@@ -1,0 +1,52 @@
+name: ROS bridge verification
+on:
+  push:
+    branches: [development/protocol2]
+  pull_request:
+    branches: [development/protocol2]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  bridge:
+    runs-on: ubuntu-22.04
+    container: ros:humble-ros-base-jammy
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install build and test dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git build-essential python3-colcon-common-extensions ros-humble-rosidl-default-generators python3-serial ripgrep
+      - uses: actions/checkout@v4
+        with:
+          path: src/lifter_comms
+          persist-credentials: false
+      - name: Fetch tested peers and firmware
+        run: |
+          checkout() {
+            git clone "https://github.com/DeanP-R/$1.git" "$2"
+            git -C "$2" checkout --detach "$3"
+            test "$(git -C "$2" rev-parse HEAD)" = "$3"
+          }
+          checkout lifter_interfaces src/lifter_interfaces 445daca3ee8f703b7645f024291cfbbb72bc8894
+          checkout lifter_control src/lifter_control 35e0edc660810ce51b834fe3aa7307c6507d8894
+          checkout Lead-Screw-State-Machine firmware 298e683721bf8e8b4a2575d96d2ab6381a022049
+      - name: Colcon build, lease tests and protocol integration
+        env:
+          ROS_LOCALHOST_ONLY: '1'
+          ROS_DOMAIN_ID: '184'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          source /opt/ros/humble/setup.bash
+          colcon build --packages-up-to lifter_control
+          colcon test --packages-up-to lifter_control
+          colcon test-result --verbose
+          source install/local_setup.bash
+          python3 -m unittest discover -s src/lifter_comms/test -v
+          python3 -m unittest discover -s firmware/test -p 'test_*.py' -v
+          bash firmware/test/build-virtual-lifter.sh "$PWD/plant-default" default
+          bash firmware/test/build-virtual-lifter.sh "$PWD/plant-tracking" tracking
+          python3 src/lifter_control/test/pty_ros.py ./plant-default ./plant-tracking

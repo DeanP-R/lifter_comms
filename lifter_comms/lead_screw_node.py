@@ -49,6 +49,7 @@ class Bridge(Node):
         self.stop_query = None
         self.drive_off = False
         self.firmware_state = None
+        self.arm_available_since = float('inf')
         self.latched = False
         self.supervision_state = SupervisorState.DISARMED
         self.reason = 'startup'
@@ -78,7 +79,7 @@ class Bridge(Node):
     def submit(self, handler, request, response, priority=False):
         future = Future()
         try:
-            (self.priority if priority else self.work).put_nowait((future, handler, request, response))
+            (self.priority if priority else self.work).put_nowait((future, handler, request, response, monotonic()))
             return future.result(timeout=.2)
         except (queue.Full, TimeoutError):
             future.cancel()
@@ -132,6 +133,7 @@ class Bridge(Node):
 
     def begin_stop(self, reason, expired=False):
         self.lease.revoke()
+        self.arm_available_since = float('inf')
         self.latched |= expired
         if self.stop_phase:
             return self.stop_sequence
@@ -157,15 +159,19 @@ class Bridge(Node):
                 try:
                     for pending_work in (self.priority, self.work):
                         self.check_lease()
-                        if pending_work is self.work and self.stop_phase:
-                            continue
                         try:
-                            future, handler, request, response = pending_work.get_nowait()
+                            future, handler, request, response, received = pending_work.get_nowait()
                         except queue.Empty:
                             continue
                         if future.set_running_or_notify_cancel():
                             try:
-                                future.set_result(handler(request, response))
+                                if (handler == self.supervise and
+                                        request.operation == Supervision.Request.ARM and
+                                        received < self.arm_available_since):
+                                    response.message = 'Arm requires a fresh request after drive-off verification'
+                                    future.set_result(response)
+                                else:
+                                    future.set_result(handler(request, response))
                             except (OSError, serial.SerialException) as error:
                                 future.set_result(response)
                                 raise error
@@ -206,6 +212,7 @@ class Bridge(Node):
     def disconnect(self, reason):
         self.get_logger().warning(reason)
         self.lease.revoke()
+        self.arm_available_since = float('inf')
         self.cancel_operations()
         if self.port:
             try:
@@ -368,7 +375,7 @@ class Bridge(Node):
             self.phase = 'telemetry'
         elif self.phase == 'telemetry':
             self.ready = True
-            self.last_sample = monotonic()
+            self.arm_available_since = self.last_sample = monotonic()
             self.state(SupervisorState.FAULTED if self.latched else SupervisorState.DISARMED,
                        'explicit operator arm required', True)
 

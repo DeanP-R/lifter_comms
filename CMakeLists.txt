@@ -11,6 +11,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
 
 install(PROGRAMS
   lifter_comms/lifter_serial_node.py
+  lifter_comms/lead_screw_node.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

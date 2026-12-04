@@ -67,6 +67,9 @@ class Bridge(Node):
         self.last_sample = None
         self.next_ping = 0
         self.phase = 'version'
+        self.expired_snapshot = None
+        self.deadline_watcher = threading.Thread(target=self.watch_deadline, daemon=True)
+        self.deadline_watcher.start()
         self.worker = threading.Thread(target=self.run_transport, daemon=True)
         self.worker.start()
 
@@ -88,6 +91,12 @@ class Bridge(Node):
             return response
 
     def submit_command(self, request, response):
+        if request.command not in (6, 8):
+            session, deadline = self.lease.snapshot
+            if (not session or getattr(request, 'session', '') != session or
+                    self.expired_snapshot is self.lease.snapshot or monotonic() >= deadline):
+                response.message = 'Valid operator lease required'
+                return response
         return self.submit(self.command, request, response, request.command == 6)
 
     def submit_supervision(self, request, response):
@@ -147,8 +156,18 @@ class Bridge(Node):
         self.state(SupervisorState.STOP_PENDING, reason)
         return sequence
 
+    def watch_deadline(self):
+        # The serial worker owns mutations. This observer only latches an immutable
+        # generation, so a concurrent rearm cannot inherit an earlier expiry.
+        while not self.shutdown.is_set():
+            snapshot = self.lease.snapshot
+            if snapshot[0] and monotonic() >= snapshot[1]:
+                self.expired_snapshot = snapshot
+            self.shutdown.wait(.01)
+
     def check_lease(self):
-        if self.lease.session and not self.lease.active(monotonic()):
+        if self.lease.session and (self.expired_snapshot is self.lease.snapshot or
+                                   not self.lease.active(monotonic())):
             self.begin_stop('operator lease expired', expired=True)
 
     def run_transport(self):
@@ -476,6 +495,7 @@ def main():
         pass
     finally:
         node.shutdown.set()
+        node.deadline_watcher.join(timeout=.1)
         node.worker.join(timeout=1.)
         executor.shutdown(timeout_sec=1.)
         node.destroy_node()

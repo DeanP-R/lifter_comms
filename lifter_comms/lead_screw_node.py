@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
 """Single-owner ROS bridge for lead-screw firmware 2.1.1."""
+from concurrent.futures import Future, TimeoutError
+import queue
 import struct
+import threading
 from time import monotonic
 
 import rclpy
-from rclpy.clock import Clock, ClockType
+from rclpy.qos import QoSProfile, DurabilityPolicy
 from rclpy.node import Node
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
 import serial
 
-from lifter_interfaces.msg import Event, Telemetry
-from lifter_interfaces.srv import Command
+from lifter_interfaces.msg import Event, SupervisorState, Telemetry
+from lifter_interfaces.srv import Command, SupervisedCommand, Supervision
+from operator_lease import OperatorLease
 
 
 def crc8(data):
@@ -28,7 +34,26 @@ class Bridge(Node):
         self.declare_parameter('boot_delay', 2.0)
         self.events = self.create_publisher(Event, 'lifter/events', 50)
         self.samples = self.create_publisher(Telemetry, 'lifter/telemetry', 20)
-        self.create_service(Command, 'lifter/command', self.command)
+        callbacks = ReentrantCallbackGroup()
+        self.create_service(Command, 'lifter/command', self.submit_command, callback_group=callbacks)
+        self.create_service(SupervisedCommand, 'lifter/supervised_command', self.submit_command, callback_group=callbacks)
+        self.create_service(Supervision, 'lifter/supervision', self.submit_supervision, callback_group=callbacks)
+        self.supervisor = self.create_publisher(
+            SupervisorState, 'lifter/supervisor',
+            QoSProfile(depth=16, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.lease = OperatorLease()
+        self.work = queue.Queue(maxsize=8)
+        self.priority = queue.Queue(maxsize=8)
+        self.shutdown = threading.Event()
+        self.stop_phase = None
+        self.stop_query = None
+        self.drive_off = False
+        self.firmware_state = None
+        self.latched = False
+        self.supervision_state = SupervisorState.DISARMED
+        self.reason = 'startup'
+        self.path = self.get_parameter('port').value
+        self.boot_delay = self.get_parameter('boot_delay').value
         self.connect_after = 0
         self.port = None
         self.sequence = 127
@@ -41,8 +66,120 @@ class Bridge(Node):
         self.last_sample = None
         self.next_ping = 0
         self.phase = 'version'
-        self.resync_after_stop = False
-        self.create_timer(.01, self.tick, clock=Clock(clock_type=ClockType.STEADY_TIME))
+        self.worker = threading.Thread(target=self.run_transport, daemon=True)
+        self.worker.start()
+
+    def state(self, state, reason, drive_off=False):
+        self.supervision_state, self.reason, self.drive_off = state, reason, drive_off
+        self.supervisor.publish(SupervisorState(
+            stamp=self.get_clock().now().to_msg(), state=state, reason=reason,
+            drive_off_confirmed=drive_off))
+
+    def submit(self, handler, request, response, priority=False):
+        future = Future()
+        try:
+            (self.priority if priority else self.work).put_nowait((future, handler, request, response))
+            return future.result(timeout=.2)
+        except (queue.Full, TimeoutError):
+            future.cancel()
+            response = type(response)()
+            response.message = 'Request queue unavailable or outcome unknown'
+            return response
+
+    def submit_command(self, request, response):
+        return self.submit(self.command, request, response, request.command == 6)
+
+    def submit_supervision(self, request, response):
+        return self.submit(self.supervise, request, response, request.operation == Supervision.Request.RELEASE)
+
+    def supervise(self, request, response):
+        now = monotonic()
+        if request.operation == Supervision.Request.ARM:
+            if (self.lease.session or not self.ready or self.stop_phase or
+                    not self.drive_off or self.firmware_state != 0):
+                response.message = 'Arm requires an available, confirmed drive-off Idle bridge'
+                return response
+            self.lease.arm(now)
+            self.latched = False
+            self.state(SupervisorState.ARMED, 'operator armed', True)
+        elif request.operation == Supervision.Request.RENEW:
+            if not self.lease.renew(request.session, request.challenge, now):
+                response.message = 'Invalid, stale or expired renewal'
+                return response
+        elif request.operation == Supervision.Request.RELEASE:
+            if not self.lease.active(now) or request.session != self.lease.session:
+                response.message = 'No matching operator lease'
+                return response
+            self.begin_stop('operator released')
+            response.accepted = True
+            return response
+        else:
+            response.message = 'Unsupported supervision operation'
+            return response
+        response.accepted = True
+        response.session, response.challenge = self.lease.session, self.lease.challenge
+        return response
+
+    def cancel_operations(self):
+        sequences = {self.active[1]} if self.active else set()
+        if self.candidate is not None:
+            sequences.add(self.candidate)
+        if self.pending and self.pending[0] != 16:
+            sequences.add(self.pending[1])
+        self.pending = self.active = self.candidate = None
+        for sequence in sequences:
+            self.publish_event(0xe1, sequence)
+
+    def begin_stop(self, reason, expired=False):
+        self.lease.revoke()
+        self.latched |= expired
+        if self.stop_phase:
+            return self.stop_sequence
+        if expired:
+            self.state(SupervisorState.LEASE_EXPIRED, reason)
+        sequence = self.next_sequence()
+        self.cancel_operations()
+        self.stop_sequence = sequence
+        self.stop_phase = 'stop'
+        self.stop_deadline = monotonic() + .45
+        self.state(SupervisorState.STOP_PENDING, reason)
+        return sequence
+
+    def check_lease(self):
+        if self.lease.session and not self.lease.active(monotonic()):
+            self.begin_stop('operator lease expired', expired=True)
+
+    def run_transport(self):
+        self.state(SupervisorState.DISARMED, 'waiting for firmware handshake')
+        try:
+            while not self.shutdown.is_set():
+                self.check_lease()
+                try:
+                    for pending_work in (self.priority, self.work):
+                        self.check_lease()
+                        if pending_work is self.work and self.stop_phase:
+                            continue
+                        try:
+                            future, handler, request, response = pending_work.get_nowait()
+                        except queue.Empty:
+                            continue
+                        if future.set_running_or_notify_cancel():
+                            try:
+                                future.set_result(handler(request, response))
+                            except (OSError, serial.SerialException) as error:
+                                future.set_result(response)
+                                raise error
+                    self.poll(monotonic())
+                except (OSError, serial.SerialException) as error:
+                    self.disconnect(str(error))
+                self.shutdown.wait(.01)
+        finally:
+            if self.port:
+                try:
+                    self.send(6, self.next_sequence())
+                except (OSError, serial.SerialException):
+                    pass
+                self.port.close()
 
     def send(self, code, sequence, value=0):
         body = struct.pack('<BBiB', code, sequence, value, 0)
@@ -68,6 +205,8 @@ class Bridge(Node):
 
     def disconnect(self, reason):
         self.get_logger().warning(reason)
+        self.lease.revoke()
+        self.cancel_operations()
         if self.port:
             try:
                 self.send(6, self.next_sequence())
@@ -75,18 +214,34 @@ class Bridge(Node):
                 pass
             self.port.close()
         self.port = None
-        self.pending = self.active = self.candidate = None
         self.ready = False
-        self.resync_after_stop = False
-        self.connect_after = monotonic() + 1
+        self.stop_phase = None
+        self.firmware_state = None
+        self.latched = True
+        self.connect_after = monotonic() + 1.6
+        self.state(SupervisorState.FAULTED, reason)
         self.publish_event(0xe0)
 
     def command(self, request, response):
         code = request.command
         response.message = 'Bridge unavailable or command unsupported'
-        if not self.ready or code not in (1, 2, 3, 4, 5, 6, 8, 9, 17):
+        if code == 6 and self.port and (self.ready or self.stop_phase):
+            response.sequence = self.begin_stop('operator STOP')
+            response.queued = True
+            response.message = 'STOP queued; await drive-off evidence'
             return response
-        if code != 6 and (self.pending or monotonic() < self.next_send):
+        if not self.ready or self.stop_phase or code not in (1, 2, 3, 4, 5, 8, 9, 17):
+            return response
+        now = monotonic()
+        if code != 8 and (not self.lease.active(now) or
+                          self.lease.deadline - now <= .07 or
+                          getattr(request, 'session', '') != self.lease.session):
+            response.message = 'Valid operator lease required'
+            return response
+        if code == 8 and (not self.drive_off or self.firmware_state != 5):
+            response.message = 'CLEAR requires confirmed drive-off Fault state'
+            return response
+        if self.pending or now < self.next_send:
             response.message = 'Request in progress'
             return response
         if code == 17 and request.candidate_sequence != self.candidate:
@@ -97,16 +252,15 @@ class Bridge(Node):
             return response
         sequence = ((self.last_motion + 1) & 255 if code <= 4
                     else request.candidate_sequence if code == 17 else self.next_sequence())
-        try:
-            self.request(code, sequence, request.value if code in (2, 3, 9) else 0)
-        except (OSError, serial.SerialException) as error:
-            self.disconnect(str(error))
-            return response
         if code <= 4:
-            self.active = code, sequence, monotonic() + (17 if code == 1 else 9)
-        elif code == 6:
-            self.active = self.candidate = None
-            self.resync_after_stop = True
+            self.state(SupervisorState.ARMED, 'motion requested')
+            self.active = code, sequence, now + (17 if code == 1 else 9)
+        if code != 8 and self.lease.deadline - monotonic() <= .07:
+            if code <= 4:
+                self.active = None
+            response.message = 'Valid operator lease required'
+            return response
+        self.request(code, sequence, request.value if code in (2, 3, 9) else 0)
         response.queued = True
         response.sequence = sequence
         response.message = 'Sent; await firmware event'
@@ -129,6 +283,7 @@ class Bridge(Node):
                                encoder_mm=encoder / self.scale,
                                sensor_diagnostic=raw & 0xffffffff, sensor_flags=diag)
             sample.stamp = self.get_clock().now().to_msg()
+            self.firmware_state = sample.state
             self.samples.publish(sample)
             self.sample = []
             self.last_sample = monotonic()
@@ -142,8 +297,15 @@ class Bridge(Node):
                 self.telemetry(frame)
             return
         if code == 0x85:
-            self.active = self.candidate = None
             self.publish_event(*frame)
+            self.firmware_state = 5
+            self.latched = True
+            if self.ready:
+                self.begin_stop('firmware fault')
+            return
+        if self.stop_phase:
+            self.stop_frame(code, sequence, value, flags)
+            return
         if self.active and self.active[1] == sequence:
             operation = self.active[0]
             if code == 0x89 and operation == 1:
@@ -170,10 +332,6 @@ class Bridge(Node):
             self.publish_event(*frame)
             if command == 5 and code == 0x80:
                 self.active = None
-            if command == 6 and self.resync_after_stop:
-                self.resync_after_stop = False
-                self.ready = False
-                self.phase = 'sequence'
             if command <= 4:
                 if code == 0x81:
                     self.active = None
@@ -201,27 +359,70 @@ class Bridge(Node):
                 self.disconnect('Invalid firmware encoder calibration')
             else:
                 self.scale = value
-                self.phase = 'telemetry'
+                self.phase = 'off'
+        elif self.phase == 'off':
+            if value or flags:
+                self.disconnect('Motor drive not off after handshake')
+                return
+            self.drive_off = True
+            self.phase = 'telemetry'
         elif self.phase == 'telemetry':
             self.ready = True
             self.last_sample = monotonic()
+            self.state(SupervisorState.FAULTED if self.latched else SupervisorState.DISARMED,
+                       'explicit operator arm required', True)
 
-    def tick(self):
-        now = monotonic()
-        try:
-            self.poll(now)
-        except (OSError, serial.SerialException) as error:
-            self.disconnect(str(error))
+    def stop_frame(self, code, sequence, value, flags):
+        if sequence != self.stop_query:
+            return
+        if self.stop_phase == 'ack' and code == 0x80:
+            self.publish_event(code, sequence, value, flags)
+            self.stop_phase = 'status'
+        elif self.stop_phase == 'status_reply' and code == 0x82 and flags in (0, 5):
+            self.firmware_state = flags
+            self.stop_phase = 'pwm'
+        elif self.stop_phase == 'pwm_reply' and code == 0x8a and value == 0 and flags == 0:
+            self.stop_phase = None
+            self.publish_event(0xe2, self.stop_sequence, flags=self.firmware_state)
+            self.state(SupervisorState.FAULTED if self.latched else SupervisorState.DISARMED,
+                       self.reason + '; firmware reports drive off', True)
+            # Recover the last accepted move sequence after preemption.
+            self.ready = False
+            self.phase = 'sequence'
+        elif self.stop_phase == 'status_reply' and code == 0x82:
+            self.stop_phase = 'status'
+
+    def poll_stop(self, now):
+        if now >= self.stop_deadline:
+            self.disconnect('STOP could not be confirmed; UART lease renewal disabled')
+        elif self.stop_phase == 'stop':
+            self.stop_query = self.stop_sequence
+            self.send(6, self.stop_query)
+            self.stop_phase = 'ack'
+            self.stop_ack_deadline = now + .12
+        elif self.stop_phase == 'ack' and now >= self.stop_ack_deadline:
+            self.stop_phase = 'status'
+        elif self.stop_phase in ('status', 'pwm') and now >= self.next_send:
+            self.stop_query = self.next_sequence()
+            if self.stop_phase == 'status':
+                self.send(7, self.stop_query)
+                self.stop_phase = 'status_reply'
+            else:
+                self.send(18, self.stop_query, 6)
+                self.stop_phase = 'pwm_reply'
 
     def poll(self, now):
         if not self.port:
-            path = self.get_parameter('port').value
+            path = self.path
             if not path or now < self.connect_after:
                 return
             self.port = serial.Serial(path, 115200, timeout=0, write_timeout=.05, exclusive=True)
-            self.next_send = now + self.get_parameter('boot_delay').value
+            self.next_send = now + self.boot_delay
             self.phase = 'version'
             self.buffer = bytearray()
+            self.sample = []
+        if self.stop_phase == 'stop':
+            self.poll_stop(now)
         self.buffer.extend(self.port.read(256))
         while self.port and self.buffer:
             if self.buffer[0] != 0xaa:
@@ -236,6 +437,10 @@ class Bridge(Node):
                 del self.buffer[0]
         if not self.port:
             return
+        self.check_lease()
+        if self.stop_phase:
+            self.poll_stop(monotonic())
+            return
         if (self.pending and now >= self.pending[2] or self.active and now >= self.active[2]
                 or self.ready and now - self.last_sample >= 1.25):
             self.disconnect('Firmware response, completion or telemetry timed out')
@@ -244,9 +449,11 @@ class Bridge(Node):
             return
         if not self.ready:
             code, value = {'version': (18, 0), 'status': (7, 0), 'stop': (6, 0),
-                           'sequence': (18, 18), 'scale': (18, 21), 'telemetry': (10, 0)}[self.phase]
+                           'sequence': (18, 18), 'scale': (18, 21), 'off': (18, 6),
+                           'telemetry': (10, 0)}[self.phase]
             self.request(code, self.next_sequence(), value)
-        elif now >= self.next_ping:
+        elif (now >= self.next_ping and self.lease.active(monotonic()) and
+              self.lease.deadline - monotonic() > .07):
             self.next_ping = now + .30
             self.request(16, self.next_sequence())
 
@@ -254,17 +461,16 @@ class Bridge(Node):
 def main():
     rclpy.init()
     node = Bridge()
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(node)
     try:
-        rclpy.spin(node)
+        executor.spin()
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
     finally:
-        if node.port:
-            try:
-                node.send(6, node.next_sequence())
-            except (OSError, serial.SerialException):
-                pass
-            node.port.close()
+        node.shutdown.set()
+        node.worker.join(timeout=1.)
+        executor.shutdown(timeout_sec=1.)
         node.destroy_node()
         rclpy.try_shutdown()
 

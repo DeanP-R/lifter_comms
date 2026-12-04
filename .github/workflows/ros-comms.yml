@@ -32,7 +32,7 @@ jobs:
             test "$(git -C "$2" rev-parse HEAD)" = "$3"
           }
           checkout lifter_interfaces src/lifter_interfaces 445daca3ee8f703b7645f024291cfbbb72bc8894
-          checkout lifter_control src/lifter_control 35e0edc660810ce51b834fe3aa7307c6507d8894
+          checkout lifter_control src/lifter_control 8a795e43c401e41c86007c7a59bfd070f66fc757
           checkout Lead-Screw-State-Machine firmware 298e683721bf8e8b4a2575d96d2ab6381a022049
       - name: Colcon build, lease tests and protocol integration
         env:
